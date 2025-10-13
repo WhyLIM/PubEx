@@ -1,5 +1,5 @@
 """
-PubMed文献数据爬取工具
+PubMed文献数据爬取工具 - 优化版（使用 History 功能，改进进度条）
 
 配置说明:
 - email: 邮箱地址（可选，但NCBI建议提供以便出现问题时联系用户）
@@ -21,46 +21,8 @@ import argparse
 import os
 import json
 from datetime import datetime
+from tqdm import tqdm
 
-try:
-    from tqdm import tqdm
-except ImportError:
-    print("警告: 未安装tqdm库，进度条功能不可用。可运行 'pip install tqdm' 来安装。")
-    tqdm = None
-
-class ProgressBar:
-    """简单的进度条类，用于在没有tqdm的情况下显示进度"""
-    def __init__(self, total, desc="Progress", width=50):
-        self.total = total
-        self.current = 0
-        self.desc = desc
-        self.width = width
-        self.start_time = time.time()
-    
-    def update(self, n=1):
-        self.current += n
-        self._display()
-    
-    def _display(self):
-        if self.total == 0:
-            return
-        
-        progress = self.current / self.total
-        filled = int(self.width * progress)
-        bar = '█' * filled + '░' * (self.width - filled)
-        
-        elapsed = time.time() - self.start_time
-        rate = self.current / elapsed if elapsed > 0 else 0
-        eta = (self.total - self.current) / rate if rate > 0 else 0
-        
-        print(f"\r{self.desc}: {bar} {self.current}/{self.total} ({progress:.1%}) "
-              f"[{elapsed:.0f}s<{eta:.0f}s, {rate:.2f}it/s]", end="", flush=True)
-        
-        if self.current >= self.total:
-            print()  # 完成时换行
-    
-    def close(self):
-        pass
 
 class PubMedFetcher:
     def __init__(self, config):
@@ -80,13 +42,10 @@ class PubMedFetcher:
         self.task_wait_time = config.get('task_wait_time', 5)
         
         # 根据是否有api_key设置API等待时间
-        # 有api_key时每秒最多10个查询(0.1秒间隔)，否则每秒最多3个查询(0.33秒间隔)
         cfg_wait = config.get('api_wait_time', None)
         if cfg_wait is None:
-            # 有 api_key 默认 0.1s；无 api_key 默认 0.33s
-            self.api_wait_time = 0.1 if self.api_key else 0.33
+            self.api_wait_time = 0.2 if self.api_key else 0.5
         else:
-            # 允许用户自定义为字符串/数值，统一转成 float
             self.api_wait_time = float(cfg_wait)
                 
         # 设置基本参数
@@ -100,7 +59,6 @@ class PubMedFetcher:
         ssl._create_default_https_context = ssl._create_unverified_context
         
         # 提取日期的正则表达式模式
-        # self.date_pattern = re.compile(r'\b\d{4} \b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b \d{1,2}')
         self.date_pattern = re.compile(r'\b\d{4}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\b')
 
         # 统计信息
@@ -119,14 +77,6 @@ class PubMedFetcher:
         
         self.log_dir = config.get('log_dir', 'logs')
         self.output_dir = config.get('output_dir', '.')
-    
-    def create_progress_bar(self, total, desc="Processing"):
-        """创建进度条"""
-        if tqdm is not None:
-            return tqdm(total=total, desc=desc, unit="articles", ncols=100,
-                       bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]')
-        else:
-            return ProgressBar(total=total, desc=desc)
     
     def log_message(self, message, level="INFO"):
         """记录日志消息"""
@@ -159,7 +109,7 @@ class PubMedFetcher:
                 return result
             except HTTPError as e:
                 if e.code in [429, 500, 502, 503, 504]:
-                    wait_time = self.retry_wait_time * (attempt + 1)  # 线性增加等待时间
+                    wait_time = self.retry_wait_time * (attempt + 1)
                     self.log_message(f"HTTP 错误 {e.code}，等待 {wait_time} 秒后重试...", "WARNING")
                     self.stats["retries"] += 1
                     time.sleep(wait_time)
@@ -187,13 +137,11 @@ class PubMedFetcher:
         返回值:
         - 格式化的出版日期
         """
-        # 优先使用DP(Date of Publication)字段
         if 'DP' in record:
             match = self.date_pattern.search(record['DP'])
             if match:
                 return match.group()
         
-        # 备选使用SO字段
         if 'SO' in record:
             match = self.date_pattern.search(record['SO'])
             if match:
@@ -203,13 +151,12 @@ class PubMedFetcher:
     
     def fetch_pubmed_data(self, term, fname):
         """
-        从 PubMed 获取文献信息并保存到 CSV 文件
+        从 PubMed 获取文献信息并保存到 CSV 文件（使用 History 功能）
         
         参数:
         - term: 检索词
         - fname: 保存文件名
         """
-        # 构建完整的文件路径
         full_fname = os.path.join(self.output_dir, fname)
         
         self.log_message(f"开始检索: {term}")
@@ -217,66 +164,56 @@ class PubMedFetcher:
         
         # 检查是否有现有数据(断点续传)
         existing_pmids, data = self.check_existing_data(full_fname)
+        initial_data_count = len(data)
         
-        # 获取符合条件的文章总数
-        print("📊 正在查询文章总数...")
-        handle_esearch = self.fetch_with_retry(Entrez.esearch, db="pubmed", term=term, retmax=0)
-        record_esearch = Entrez.read(handle_esearch)
+        # ============ 使用 History 功能进行搜索 ============
+        print("📊 正在根据检索词进行搜索...")
+        handle_esearch = self.fetch_with_retry(
+            Entrez.esearch, 
+            db="pubmed", 
+            term=term, 
+            usehistory="y",  # 启用 history 功能
+            retmax=0,  # 只获取计数，不返回ID列表
+            idtype="acc"
+        )
+        search_results = Entrez.read(handle_esearch)
         handle_esearch.close()
         
-        retmax = int(record_esearch.get("Count", 0) or 0)
-        self.stats["total_articles"] = retmax
-        self.log_message(f"找到符合条件的文章总数: {retmax}")
+        # 获取搜索结果信息
+        count = int(search_results.get("Count", 0) or 0)
+        webenv = search_results.get("WebEnv")
+        query_key = search_results.get("QueryKey")
         
-        if retmax == 0:
+        self.stats["total_articles"] = count
+        self.log_message(f"找到符合条件的文章总数: {count}")
+        self.log_message(f"WebEnv: {webenv[:20]}... (已保存)")
+        self.log_message(f"QueryKey: {query_key}")
+        
+        if count == 0:
             print("❌ 没有找到符合条件的文章")
             return
         
-        time.sleep(2)  # 减轻API负担
-        
-        # 获取PMID列表
-        print("🔍 正在获取文章ID列表...")
-        pmid_progress = self.create_progress_bar(1, "获取PMID")
-        
+        # ============ 处理断点续传 ============
+        # 需要先获取所有PMID来判断哪些已处理
+        print("🔍 正在获取文章ID列表用于断点续传...")
         pmid_list = []
-        if retmax < 10000:
-            # 如果文章数量小于10000，一次性获取
-            handle_esearch = self.fetch_with_retry(Entrez.esearch, db="pubmed", term=term, retmax=retmax)
-            record_esearch = Entrez.read(handle_esearch)
-            handle_esearch.close()
-            pmid_list = record_esearch["IdList"]
-        else:
-            # 如果文章数量太多，按年份分批获取
-            self.log_message(f"文章数量超过 9999，按年份分批获取")
-            start_year = 2004
-            end_year = datetime.now().year
-            year_progress = self.create_progress_bar(end_year - start_year + 1, "按年份获取")
-            
-            for year in range(start_year, end_year + 1):
-                subterm = term + f' AND (("{year}"[Date - Publication] : "{year}"[Date - Publication]))'
-                handle_esearch = self.fetch_with_retry(Entrez.esearch, db="pubmed", term=subterm, retmax=0)
-                record_esearch = Entrez.read(handle_esearch)
-                handle_esearch.close()
-                year_count = int(record_esearch.get("Count", 0) or 0)
-                
-                if year_count > 0:
-                    handle_esearch = self.fetch_with_retry(Entrez.esearch, db="pubmed", term=subterm, retmax=year_count)
-                    record_esearch = Entrez.read(handle_esearch)
-                    handle_esearch.close()
-                    pmid_list += record_esearch["IdList"]
-                
-                year_progress.update(1)
-                time.sleep(2)  # 减轻API负担
-            
-            year_progress.close()
-            # 去重并排序，过滤掉无效的PMID
-            pmid_list = [pmid for pmid in set(pmid_list) if pmid and str(pmid).strip()]
-            # 只保留数字字符串，避免转换错误
-            pmid_list = [pmid for pmid in pmid_list if str(pmid).strip().isdigit()]
-            pmid_list = sorted(pmid_list, key=lambda x: int(x), reverse=True)
         
-        pmid_progress.update(1)
-        pmid_progress.close()
+        # 分批获取PMID列表（用于断点续传判断）
+        pmid_batch_size = 9999  # 每次获取 9999 个ID
+        for start in range(0, count, pmid_batch_size):
+            retmax = min(pmid_batch_size, count - start)
+            handle = self.fetch_with_retry(
+                Entrez.esearch,
+                db="pubmed",
+                term=term,
+                retstart=start,
+                retmax=retmax,
+                usehistory="n"  # 这里不需要history，只是获取ID
+            )
+            results = Entrez.read(handle)
+            handle.close()
+            pmid_list.extend(results["IdList"])
+            time.sleep(self.api_wait_time)
         
         # 过滤已处理的PMID
         pmid_list = [pmid for pmid in pmid_list if pmid not in existing_pmids]
@@ -287,67 +224,128 @@ class PubMedFetcher:
             print("✅ 所有文章都已处理完成")
             return
         
-        # 创建主进度条
+        # ============ 使用 History 批量获取文章详情 ============
+        print(f"📚 开始批量获取文章详情...")
         total_to_process = len(pmid_list)
-        main_progress = self.create_progress_bar(total_to_process, f"📚 处理文章")
         
-        # 分批处理文章
-        batch_count = (len(pmid_list) - 1) // self.batch_size + 1
+        # 创建双层进度条：批次进度 + 文章处理进度
+        batch_count = (count + self.batch_size - 1) // self.batch_size
+        batch_progress = tqdm(
+            total=batch_count,
+            desc=f"📦 批次进度",
+            unit="batch",
+            position=0,
+            ncols=100,
+            bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt} batches'
+        )
         
-        for i in range(0, len(pmid_list), self.batch_size):
-            batch_pmids = pmid_list[i:i + self.batch_size]
-            batch_num = i // self.batch_size + 1
+        article_progress = tqdm(
+            total=total_to_process, 
+            desc=f"📚 文章处理", 
+            unit="篇", 
+            position=1,
+            ncols=100,
+            bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]'
+        )
+        
+        # 分批处理（使用 history 的 retstart 和 retmax）
+        processed_count = 0
+        skipped_count = 0
+        
+        for batch_idx, start in enumerate(range(0, count, self.batch_size), 1):
+            # 更新批次描述，显示跳过的文章数
+            batch_progress.set_description(
+                f"📦 批次 {batch_idx}/{batch_count} (已跳过: {skipped_count})"
+            )
             
-            # 获取文章详情
-            handle_efetch = self.fetch_with_retry(Entrez.efetch, db="pubmed", id=batch_pmids, rettype='medline', retmode="text")
+            # ============ 使用 WebEnv 和 QueryKey 而不是 ID 列表 ============
+            handle_efetch = self.fetch_with_retry(
+                Entrez.efetch,
+                db="pubmed",
+                rettype='medline',
+                retmode="text",
+                retstart=start,  # 从哪个位置开始
+                retmax=self.batch_size,  # 获取多少条
+                webenv=webenv,  # 使用 WebEnv
+                query_key=query_key,  # 使用 QueryKey
+                idtype="acc"
+            )
             records_efetch = list(Medline.parse(handle_efetch))
             handle_efetch.close()
             
+            # 过滤出需要处理的记录
+            records_to_process = [
+                r for r in records_efetch 
+                if r.get('PMID') and r.get('PMID') not in existing_pmids
+            ]
+            
+            # 统计跳过的文章数
+            batch_skipped = len(records_efetch) - len(records_to_process)
+            skipped_count += batch_skipped
+            
+            if not records_to_process:
+                batch_progress.update(1)
+                time.sleep(self.api_wait_time)
+                continue
+            
             # 批量获取引用信息
-            batch_pmids_valid = [record.get('PMID', 'NA') for record in records_efetch if record.get('PMID', 'NA') != 'NA']
-            citation_data = self.fetch_citation_data_batch(batch_pmids_valid)
+            batch_pmids = [record.get('PMID') for record in records_to_process]
+            citation_data = self.fetch_citation_data_batch(batch_pmids)
             
             # 处理每篇文章
-            for record_efetch in records_efetch:
+            for record_efetch in records_to_process:
                 PMID = record_efetch.get('PMID', 'NA')
                 
-                # 获取引用信息（从批量结果中获取）
+                # 获取引用信息
                 linked, references = citation_data.get(PMID, ([], []))
                 
                 # 提取发布日期
                 formatted_publication_date = self.extract_publication_date(record_efetch)
                 
                 # 创建记录
-                record_dict = self.create_record_dict(record_efetch, formatted_publication_date, linked, references)
+                record_dict = self.create_record_dict(
+                    record_efetch, 
+                    formatted_publication_date, 
+                    linked, 
+                    references
+                )
                 data.append(record_dict)
                 
                 # 更新统计信息和进度条
                 self.stats["fetched_articles"] += 1
-                main_progress.update(1)
+                processed_count += 1
+                article_progress.update(1)
+            
+            # 更新批次进度
+            batch_progress.update(1)
             
             # 定期保存结果
-            self.save_results(data, full_fname)
+            if processed_count > 0:
+                self.save_results(data, full_fname)
             
             # 保存统计信息
             self.save_stats()
             
             # 批次间休息
-            if i + self.batch_size < len(pmid_list):
-                time.sleep(self.api_wait_time)  # 减轻API负担
+            if start + self.batch_size < count:
+                time.sleep(self.api_wait_time)
         
-        main_progress.close()
+        batch_progress.close()
+        article_progress.close()
         
         # 最终保存
         self.save_results(data, full_fname)
         
         # 显示完成信息
         elapsed = (datetime.now() - self.stats["start_time"]).total_seconds() / 60
-        total_processed = len(data) + len(existing_pmids)
-        print(f"✅ 完成! 共处理 {total_processed} 篇文章 (新增: {len(data)}, 已有: {len(existing_pmids)})")
+        total_processed = len(data)
+        new_articles = len(data) - initial_data_count
+        existing_articles = initial_data_count
+        print(f"✅ 完成! 共处理 {total_processed} 篇文章 (新增: {new_articles}, 已有: {existing_articles})")
         print(f"⏱️  总用时: {elapsed:.2f} 分钟")
         print(f"💾 结果保存至: {full_fname}")
         
-        self.log_message(f"完成! 共处理 {total_processed} 篇文章")
+        self.log_message(f"完成! 共处理 {total_processed} 篇文章 (新增: {new_articles}, 已有: {existing_articles})")
     
     def fetch_citation_data_batch(self, pmid_list):
         """
@@ -364,67 +362,74 @@ class PubMedFetcher:
         if not pmid_list:
             return citation_dict
         
-        try:
-            # 批量获取引用信息
-            handle_elink = self.fetch_with_retry(Entrez.elink, db="pubmed", id=pmid_list, linkname="pubmed_pubmed_citedin,pubmed_pubmed_refs")
-            records_elink = Entrez.read(handle_elink)
-            handle_elink.close()
-            
-            # 处理每个PMID的结果
-            for i, record in enumerate(records_elink):
-                pmid = pmid_list[i] if i < len(pmid_list) else None
-                if not pmid:
-                    continue
+        # 使用重试机制批量获取引用信息
+        for attempt in range(self.max_retries):
+            try:
+                # 批量获取引用信息
+                handle_elink = Entrez.elink(
+                    db="pubmed", 
+                    id=pmid_list,
+                    linkname="pubmed_pubmed_citedin,pubmed_pubmed_refs",
+                    retmode="xml", 
+                    cmd="neighbor"
+                )
+                records_elink = Entrez.read(handle_elink)
+                handle_elink.close()
+                
+                # 处理每个PMID的结果
+                for i, record in enumerate(records_elink):
+                    pmid = pmid_list[i] if i < len(pmid_list) else None
+                    if not pmid:
+                        continue
+                        
+                    linked = []
+                    references = []
                     
-                linked = []
-                references = []
+                    if "LinkSetDb" in record:
+                        for linkset in record["LinkSetDb"]:
+                            if linkset["LinkName"] == "pubmed_pubmed_citedin" and "Link" in linkset:
+                                linked.extend(link["Id"] for link in linkset["Link"] if link.get("Id"))
+                            elif linkset["LinkName"] == "pubmed_pubmed_refs" and "Link" in linkset:
+                                references.extend(link["Id"] for link in linkset["Link"] if link.get("Id"))
+                    
+                    citation_dict[pmid] = (linked, references)
                 
-                if "LinkSetDb" in record:
-                    for linkset in record["LinkSetDb"]:
-                        if linkset["LinkName"] == "pubmed_pubmed_citedin" and "Link" in linkset:
-                            linked.extend(link["Id"] for link in linkset["Link"] if link.get("Id"))
-                        elif linkset["LinkName"] == "pubmed_pubmed_refs" and "Link" in linkset:
-                            references.extend(link["Id"] for link in linkset["Link"] if link.get("Id"))
+                break
                 
-                citation_dict[pmid] = (linked, references)
-                
-        except Exception as e:
-            self.log_message(f"批量获取引用信息失败: {e}", "WARNING")
-            # 如果批量获取失败，回退到单个获取
-            for pmid in pmid_list:
-                citation_dict[pmid] = self.fetch_citation_data(pmid)
+            except HTTPError as e:
+                if e.code in [429, 500, 502, 503, 504]:
+                    wait_time = self.retry_wait_time * (attempt + 1)
+                    self.log_message(f"批量获取引用信息HTTP错误 {e.code}，等待 {wait_time} 秒后重试 (尝试 {attempt + 1}/{self.max_retries})...", "WARNING")
+                    self.stats["retries"] += 1
+                    time.sleep(wait_time)
+                    continue
+                else:
+                    self.log_message(f"批量获取引用信息HTTP错误: {e}", "ERROR")
+                    break
+            except (ValueError, RuntimeError) as e:
+                wait_time = self.retry_wait_time * (attempt + 1)
+                self.log_message(f"批量 elink 解析失败，错误信息：{e}，{wait_time}s 后重试 (尝试 {attempt + 1}/{self.max_retries})", "WARNING")
+                self.stats["retries"] += 1
+                time.sleep(wait_time)
+                continue
+            except Exception as e:
+                error_msg = str(e).lower()
+                if any(keyword in error_msg for keyword in ['eof', 'connection', 'closed', 'timeout', 'read failed']):
+                    wait_time = self.retry_wait_time * (attempt + 1)
+                    self.log_message(f"批量获取引用信息网络错误，等待 {wait_time} 秒后重试 (尝试 {attempt + 1}/{self.max_retries}): {e}", "WARNING")
+                    self.stats["retries"] += 1
+                    time.sleep(wait_time)
+                    if attempt < self.max_retries - 1:
+                        continue
+                else:
+                    self.log_message(f"批量获取引用信息失败: {e}", "WARNING")
+                    if attempt < self.max_retries - 1:
+                        self.stats["retries"] += 1
+                        time.sleep(self.retry_wait_time)
+                        continue
+                break
         
         return citation_dict
-    
-    def fetch_citation_data(self, PMID):
-        """
-        获取单个文章的引用和参考文献信息（备用方法）
-        
-        参数:
-        - PMID: PubMed 标识符
-        
-        返回值:
-        - linked: 引用 PMID 列表
-        - references: 参考文献 PMID 列表
-        """
-        linked = []
-        references = []
-        
-        try:
-            handle_elink = self.fetch_with_retry(Entrez.elink, db="pubmed", id=PMID, linkname="pubmed_pubmed_citedin,pubmed_pubmed_refs")
-            record_elink = Entrez.read(handle_elink)
-            handle_elink.close()
-            
-            if record_elink and "LinkSetDb" in record_elink[0]:
-                for linkset in record_elink[0]["LinkSetDb"]:
-                    if linkset["LinkName"] == "pubmed_pubmed_citedin" and "Link" in linkset:
-                        linked.extend(link["Id"] for link in linkset["Link"] if link.get("Id"))
-                    elif linkset["LinkName"] == "pubmed_pubmed_refs" and "Link" in linkset:
-                        references.extend(link["Id"] for link in linkset["Link"] if link.get("Id"))
-        except Exception as e:
-            self.log_message(f"获取引用信息失败 PMID {PMID}: {e}", "WARNING")
-        
-        return linked, references
     
     def create_record_dict(self, record_efetch, publication_date, linked, references):
         """
@@ -488,9 +493,8 @@ class PubMedFetcher:
         try:
             if os.path.exists(fname) and os.path.getsize(fname) > 0:
                 print(f"📁 检测到现有数据文件: {fname}")
-                existing_df = pd.read_csv(fname)
+                existing_df = pd.read_csv(fname, keep_default_na=False, na_values=[''])
                 print(f"📊 已有 {len(existing_df)} 篇文章，将进行断点续传")
-                # 过滤掉无效的PMID值（NaN, None, 空字符串等）
                 valid_pmids = existing_df['PMID'].dropna().astype(str)
                 valid_pmids = [pmid for pmid in valid_pmids if pmid.strip() and pmid != 'nan']
                 return set(valid_pmids), existing_df.to_dict('records')
@@ -509,22 +513,20 @@ class PubMedFetcher:
         - fname: 文件名
         """
         try:
-            # 创建目录(如果不存在)
             dir_path = os.path.dirname(os.path.abspath(fname))
             if dir_path:
                 os.makedirs(dir_path, exist_ok=True)
             
-            # 保存数据
             df = pd.DataFrame(data)
-            df.to_csv(fname, index=False)
+            df = df.fillna('NA')
+            df.to_csv(fname, index=False, na_rep='NA')
             
-            # 创建备份
             if self.overwrite_backup:
                 backup_fname = f"{os.path.splitext(fname)[0]}_backup.csv"
             else:
                 backup_fname = f"{os.path.splitext(fname)[0]}_backup_{datetime.now().strftime('%Y%m%d%H%M%S')}.csv"
             
-            df.to_csv(backup_fname, index=False)
+            df.to_csv(backup_fname, index=False, na_rep='NA')
             
         except Exception as e:
             self.log_message(f"保存数据时出错: {e}", "ERROR")
@@ -554,28 +556,25 @@ def load_config(config_file):
     with open(config_file, 'r', encoding='utf-8') as f:
         config = json.load(f)
     
-    # 验证必要的配置项
     if 'search_tasks' not in config:
         raise ValueError("配置文件中缺少 'search_tasks' 配置项")
     
     if not config['search_tasks']:
         raise ValueError("配置文件中 'search_tasks' 为空")
     
-    # 设置默认值
     default_config = {
-        'email': None,  # 邮箱不是强制性的，但NCBI建议提供以便出现问题时联系
-        'api_key': None,  # API密钥，使用时每秒最多10个查询，否则每秒最多3个查询
+        'email': None,
+        'api_key': None,
         'batch_size': 50,
         'retry_wait_time': 5,
         'max_retries': 5,
         'task_wait_time': 5,
-        'api_wait_time': None,  # 将根据是否有api_key自动设置
+        'api_wait_time': None,
         'overwrite_backup': True,
         'output_dir': './results',
         'log_dir': './logs'
     }
     
-    # 合并默认配置
     for key, value in default_config.items():
         if key not in config:
             config[key] = value
@@ -586,13 +585,13 @@ def load_config(config_file):
 def create_example_config():
     """创建示例配置文件"""
     example_config = {
-        "email": "your.email@example.com",  # 可选，但NCBI建议提供以便出现问题时联系
-        "api_key": "your_ncbi_api_key_here",  # 可选，使用API密钥每秒最多10个查询，否则每秒最多3个查询
+        "email": "your.email@example.com",
+        "api_key": "your_ncbi_api_key_here",
         "batch_size": 50,
         "retry_wait_time": 5,
         "max_retries": 5,
         "task_wait_time": 5,
-        "api_wait_time": None,  # 自动根据是否有api_key设置：有api_key时0.1秒，无api_key时0.33秒
+        "api_wait_time": None,
         "overwrite_backup": True,
         "output_dir": "./results",
         "log_dir": "./logs",
@@ -601,11 +600,6 @@ def create_example_config():
                 "name": "结直肠癌相关的生物标志物研究",
                 "term": "(biomarker[ti] OR marker[ti] OR diagnosis[ti] OR diagnostic[ti] OR prognosis[ti] OR prognostic[ti] OR indicat*[ti] OR predict*[ti] OR forecast*[ti] OR anticipate*[ti] OR target*[ti]) AND (colorectal[ti] OR colon[ti] OR rectal[ti] OR rectum[ti]) AND (tumor[ti] OR neoplasm[ti] OR cancer[ti] OR carcinoma[ti] OR malignancy[ti]) AND (\"2023/08/01\"[Date - Publication] : \"2025/08/31\"[Date - Publication])",
                 "output_file": "biomarker_colorectal_cancer_2023_2025.csv"
-            },
-            {
-                "name": "放射性肠道毒性研究",
-                "term": "(toxicities[ti] OR injury[ti] OR damage[ti] OR toxicity[ti] OR enteritis[ti]) AND (radiation[ti] OR radio*[ti]) AND (colorectal[ti] OR colon[ti] OR rectal[ti] OR rectum[ti] OR bowel[ti] OR intestine[ti] OR gastrointestinal[ti] OR intestinal[ti]) AND (\"2023/08/01\"[Date - Publication] : \"2025/08/31\"[Date - Publication])",
-                "output_file": "radiation_toxicity_bowel_2023_2025.csv"
             }
         ]
     }
@@ -619,7 +613,7 @@ def create_example_config():
 
 def parse_arguments():
     """解析命令行参数"""
-    parser = argparse.ArgumentParser(description='PubMed 文献基础信息提取工具')
+    parser = argparse.ArgumentParser(description='PubMed 文献基础信息提取工具 (优化版 - 使用 History)')
     parser.add_argument('--config', type=str, help='JSON配置文件路径')
     parser.add_argument('--create-example', action='store_true', 
                       help='创建示例配置文件 (pubmed_config.json)')
@@ -629,11 +623,6 @@ def parse_arguments():
 
 if __name__ == "__main__":
     try:
-        # 检查是否安装了tqdm
-        if tqdm is None:
-            print("💡 提示: 安装 tqdm 库可获得更好的进度条体验: pip install tqdm")
-            print()
-        
         # 解析命令行参数
         args = parse_arguments()
         
@@ -663,6 +652,7 @@ if __name__ == "__main__":
         print(f"📄 日志目录: {config['log_dir']}")
         print(f"📦 批处理大小: {config['batch_size']}")
         print(f"📋 搜索任务数量: {len(config['search_tasks'])}")
+        print(f"🚀 使用 NCBI History 功能进行优化")
         print("=" * 80)
         
         # 初始化PubMed检索工具
@@ -670,8 +660,7 @@ if __name__ == "__main__":
         
         # 创建总体进度条
         search_tasks = config['search_tasks']
-        if tqdm is not None:
-            task_progress = tqdm(total=len(search_tasks), desc="🎯 总体进度", unit="task", position=0)
+        task_progress = tqdm(total=len(search_tasks), desc="🎯 总体进度", unit="task", position=0)
         
         # 处理每个搜索任务
         for i, task in enumerate(search_tasks, 1):
@@ -687,17 +676,15 @@ if __name__ == "__main__":
             # 执行搜索
             fetcher.fetch_pubmed_data(search_term, output_file)
             
-            if tqdm is not None:
-                task_progress.update(1)
+            task_progress.update(1)
             
             # 任务间休息
             if i < len(search_tasks):
                 wait_time = config['task_wait_time']
-                print(f"⏸️  任务完成，{wait_time} 秒后继续下一个任务...")
+                print(f"\n⏸️ 任务完成，{wait_time} 秒后继续下一个任务...")
                 time.sleep(wait_time)
         
-        if tqdm is not None:
-            task_progress.close()
+        task_progress.close()
         
         print(f"\n🎉 所有 {len(search_tasks)} 个任务已完成！")
         print(f"📊 结果保存在: {config['output_dir']}")
@@ -708,4 +695,6 @@ if __name__ == "__main__":
         sys.exit(1)
     except Exception as e:
         print(f"\n💥 程序执行出错: {e}")
+        import traceback
+        traceback.print_exc()
         sys.exit(1)
