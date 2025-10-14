@@ -1,12 +1,12 @@
 """
-PubMed文献数据爬取工具 - 优化版（使用 History 功能，改进进度条）
+PubMed文献数据爬取工具
 
 配置说明:
-- email: 邮箱地址（可选，但NCBI建议提供以便出现问题时联系用户）
-- api_key: NCBI API密钥（可选但重要）
-  * 使用api_key时：每秒最多可以做10个查询
-  * 不使用api_key时：每秒最多3个查询
-  * 获取API密钥：https://www.ncbi.nlm.nih.gov/account/settings/
+- email: 邮箱地址（可选，但 NCBI 建议提供以便出现问题时联系用户）
+- api_key: NCBI API 密钥（可选但重要）
+  * 使用 api_key 时：每秒最多 10 个查询
+  * 不使用 api_key 时：每秒最多 3 个查询
+  * 获取 API 密钥：https://www.ncbi.nlm.nih.gov/account/settings/
 """
 
 import sys
@@ -195,7 +195,7 @@ class PubMedFetcher:
         
         # ============ 处理断点续传 ============
         # 需要先获取所有PMID来判断哪些已处理
-        print("🔍 正在获取文章ID列表用于断点续传...")
+        print("🔍 正在获取文章 ID 列表用于断点续传...")
         pmid_list = []
         
         # 分批获取PMID列表（用于断点续传判断）
@@ -342,7 +342,7 @@ class PubMedFetcher:
         new_articles = len(data) - initial_data_count
         existing_articles = initial_data_count
         print(f"✅ 完成! 共处理 {total_processed} 篇文章 (新增: {new_articles}, 已有: {existing_articles})")
-        print(f"⏱️  总用时: {elapsed:.2f} 分钟")
+        print(f"⏱️ 总用时: {elapsed:.2f} 分钟")
         print(f"💾 结果保存至: {full_fname}")
         
         self.log_message(f"完成! 共处理 {total_processed} 篇文章 (新增: {new_articles}, 已有: {existing_articles})")
@@ -399,12 +399,12 @@ class PubMedFetcher:
             except HTTPError as e:
                 if e.code in [429, 500, 502, 503, 504]:
                     wait_time = self.retry_wait_time * (attempt + 1)
-                    self.log_message(f"批量获取引用信息HTTP错误 {e.code}，等待 {wait_time} 秒后重试 (尝试 {attempt + 1}/{self.max_retries})...", "WARNING")
+                    self.log_message(f"批量获取引用信息 HTTP 错误 {e.code}，等待 {wait_time} 秒后重试 (尝试 {attempt + 1}/{self.max_retries})...", "WARNING")
                     self.stats["retries"] += 1
                     time.sleep(wait_time)
                     continue
                 else:
-                    self.log_message(f"批量获取引用信息HTTP错误: {e}", "ERROR")
+                    self.log_message(f"批量获取引用信息 HTTP 错误: {e}", "ERROR")
                     break
             except (ValueError, RuntimeError) as e:
                 wait_time = self.retry_wait_time * (attempt + 1)
@@ -613,8 +613,8 @@ def create_example_config():
 
 def parse_arguments():
     """解析命令行参数"""
-    parser = argparse.ArgumentParser(description='PubMed 文献基础信息提取工具 (优化版 - 使用 History)')
-    parser.add_argument('--config', type=str, help='JSON配置文件路径')
+    parser = argparse.ArgumentParser(description='PubMed 文献基础信息提取工具')
+    parser.add_argument('--config', type=str, help='JSON 配置文件路径')
     parser.add_argument('--create-example', action='store_true', 
                       help='创建示例配置文件 (pubmed_config.json)')
     
@@ -643,8 +643,8 @@ if __name__ == "__main__":
         config = load_config(args.config)
         
         # 显示配置信息
-        email_status = config['email'] if config['email'] else "未设置 (可选，但NCBI建议提供)"
-        api_key_status = "已设置 (每秒最多10个查询)" if config.get('api_key') else "未设置 (每秒最多3个查询)"
+        email_status = config['email'] if config['email'] else "未设置 (可选，但 NCBI 建议提供)"
+        api_key_status = "已设置 (每秒最多 10 个查询)" if config.get('api_key') else "未设置 (每秒最多 3 个查询)"
         
         print(f"📧 邮箱: {email_status}")
         print(f"🔑 API密钥: {api_key_status}")
